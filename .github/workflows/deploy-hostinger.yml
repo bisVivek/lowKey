@@ -1,0 +1,92 @@
+name: Deploy to Hostinger
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-hostinger
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy to lowkey.nextechzz.com
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: mbstring, bcmath, fileinfo
+          coverage: none
+
+      - name: Install Composer dependencies (production)
+        run: composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
+
+      - name: Create deployment archive
+        run: |
+          tar -czf deploy.tar.gz \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='node_modules' \
+            --exclude='tests' \
+            --exclude='storage/logs/*' \
+            --exclude='storage/framework/cache/data/*' \
+            --exclude='storage/framework/sessions/*' \
+            --exclude='storage/framework/views/*' \
+            --exclude='database/database.sqlite' \
+            .
+
+      - name: Upload to Hostinger via SCP
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.HOSTINGER_HOST }}
+          username: ${{ secrets.HOSTINGER_USERNAME }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: ${{ secrets.HOSTINGER_PORT }}
+          source: deploy.tar.gz
+          target: ${{ secrets.HOSTINGER_DEPLOY_PATH }}
+
+      - name: Extract & run post-deploy on server
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.HOSTINGER_HOST }}
+          username: ${{ secrets.HOSTINGER_USERNAME }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          port: ${{ secrets.HOSTINGER_PORT }}
+          script_stop: true
+          script: |
+            set -e
+            cd ${{ secrets.HOSTINGER_DEPLOY_PATH }}
+
+            # Backup .env (never overwrite production secrets)
+            if [ -f .env ]; then cp .env .env.backup.$(date +%Y%m%d_%H%M%S); fi
+
+            # Extract new release
+            tar -xzf deploy.tar.gz
+            rm -f deploy.tar.gz
+
+            # Ensure storage is writable
+            mkdir -p storage/framework/{cache/data,sessions,views} storage/logs bootstrap/cache
+            chmod -R 775 storage bootstrap/cache 2>/dev/null || true
+
+            # Laravel optimize
+            php artisan migrate --force
+            php artisan storage:link --force 2>/dev/null || true
+            php artisan config:cache
+            php artisan route:cache
+            php artisan view:cache
+            php artisan event:cache 2>/dev/null || true
+
+            # Filament assets (if command exists)
+            php artisan filament:optimize 2>/dev/null || true
+
+            echo "✅ Deploy complete — $(date)"
